@@ -12,7 +12,10 @@ spike/fade shape, favorites conversion, session length, age, and the week's
 platform drift measured on established games.  Games whose breakout
 probability is at least 0.15 are ranked by that probability; when none
 qualifies the answer is the empty list (a no-breakout week scores 1 only
-when empty, and any pick scores 0).
+when empty, and any pick scores 0).  The list is also capped at twice the
+number of high-confidence games (p >= 0.5, at least 3, at most 10), which
+trims low-confidence tail picks in quiet weeks.  If model.json cannot be
+read, a simple geometric-growth fallback ranker is used instead of failing.
 
 The fitted trees live in model.json beside this file (plain JSON data, read
 at run time).  Inference is pure stdlib, deterministic, no randomness and no
@@ -188,6 +191,38 @@ def rank_games(snapshot, model):
         if p >= THRESHOLD:
             scored.append((p, g["id"]))
     scored.sort(key=lambda t: (-t[0], t[1]))
+    strong = sum(1 for p, _ in scored if p >= 0.5)
+    cap = max(3, min(MAX_PICKS, 2 * strong))
+    return [gid for _, gid in scored[:cap]]
+
+
+def _fallback_rank(snapshot):
+    """Geometric-growth ranker, used only if model.json cannot be read.
+
+    Median of the last 5 days as the base level, log-linear growth over the
+    last 7 days clipped to [0, 0.12], growth sustained 20 days, then flat.
+    Keeps games whose projected final visits reach 100,000.
+    """
+    games = snapshot.get("games") or []
+    scored = []
+    for g in games:
+        if g["visits"] >= ELIGIBLE_VISITS:
+            continue
+        d = list(g["daily_visits"]) or [0]
+        base = statistics.median(d[-5:])
+        if base <= 0:
+            continue
+        r = max(0.0, min(_lograte(d, 7), 0.12))
+        gain = 0.0
+        level = base
+        for t in range(1, 31):
+            if t <= 20:
+                level = base * (1 + r) ** t
+            gain += level
+        proj = g["visits"] + gain
+        if proj >= TARGET_VISITS:
+            scored.append((proj, g["id"]))
+    scored.sort(key=lambda t: (-t[0], t[1]))
     return [gid for _, gid in scored[:MAX_PICKS]]
 
 
@@ -196,13 +231,17 @@ def main():
               or os.environ.get("INPUT_DIR", "/input"))
     out_dir = (os.environ.get("MAKEFUN_OUTPUT_DIR")
                or os.environ.get("OUTPUT_DIR", "/output"))
-    model = _load_model()
+    try:
+        model = _load_model()
+        rank = lambda snap: rank_games(snap, model)
+    except (OSError, ValueError, KeyError):
+        rank = _fallback_rank
     os.makedirs(out_dir, exist_ok=True)
     names = sorted(f for f in os.listdir(in_dir) if f.endswith(".in"))
     for name in names:
         with open(os.path.join(in_dir, name), encoding="utf-8") as f:
             snapshot = json.load(f)
-        ranked = rank_games(snapshot, model)
+        ranked = rank(snapshot)
         out_name = name[:-3] + ".out"
         with open(os.path.join(out_dir, out_name), "w", encoding="utf-8") as f:
             f.write(json.dumps({"ranked": ranked}, separators=(",", ":")) + "\n")
